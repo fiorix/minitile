@@ -98,10 +98,16 @@ func saveRender(_ bitmap: NSBitmapImageRep, name: String) throws {
     let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
     view.cacheDisplay(in: view.bounds, to: bitmap)
     try saveRender(bitmap, name: "help-header")
-    // The wide top tile of the mark is lit neon.
-    let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
-    let lit = try #require(bitmap.colorAt(x: Int((header.mark.minX + header.mark.width / 2) * scale),
-                                          y: Int((header.mark.minY + header.mark.height * 13.5 / 40) * scale))?.usingColorSpace(.sRGB))
-    #expect(lit.greenComponent > 0.8 && lit.blueComponent > 0.8 && lit.redComponent < 0.5)
+    // The wide top tile of the mark is lit cyan in both Light and Dark appearances.
+    for (mode, suffix) in [(NSAppearance.Name.darkAqua, "dark"), (.aqua, "light")] {
+        view.appearance = NSAppearance(named: mode)
+        let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try saveRender(rep, name: "help-header-\(suffix)")
+        let scale = CGFloat(rep.pixelsWide) / view.bounds.width
+        let lit = try #require(rep.colorAt(x: Int((header.mark.minX + header.mark.width / 2) * scale),
+                                           y: Int((header.mark.minY + header.mark.height * 13.5 / 40) * scale))?.usingColorSpace(.sRGB))
+        #expect(lit.greenComponent > 0.55 && lit.blueComponent > 0.72 && lit.redComponent < 0.4)
+    }
     #expect(HelpHeader.website.absoluteString == "https://minitile.app")
 }

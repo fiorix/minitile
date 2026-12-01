@@ -3,7 +3,8 @@ import MinitileCore
 import Testing
 @testable import minitile
 
-/// Renders at the environment's backing scale and samples bright, mostly opaque pixels in `rect` at half-point intervals.
+/// Renders at the environment's backing scale and samples foreground pixels (`alpha > 0.62`, above faint glass washes
+/// and placeholder icons, in either Light or Dark appearance) in `rect` at half-point intervals.
 @MainActor func drawn(_ view: NSView, in rect: CGRect) throws -> [NSColor] {
     let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
     view.cacheDisplay(in: view.bounds, to: rep)
@@ -12,7 +13,7 @@ import Testing
     for y in stride(from: rect.minY, to: rect.maxY, by: 0.5) {
         for x in stride(from: rect.minX, to: rect.maxX, by: 0.5) {
             // Bitmap rows run from the top, as the flipped view's y does.
-            if let color = rep.colorAt(x: Int(x * scale), y: Int(y * scale)), color.alphaComponent > 0.75, color.brightnessComponent > 0.3 {
+            if let color = rep.colorAt(x: Int(x * scale), y: Int(y * scale)), color.alphaComponent > 0.62 {
                 colors.append(color)
             }
         }

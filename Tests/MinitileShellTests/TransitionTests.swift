@@ -225,10 +225,6 @@ private let up = TransitionKind.slide(TransitionDirection(dx: 0, dy: -1))
 @Test @MainActor func overlayStaysBelowTheIndicatorAndAboveNormalWindows() {
     #expect(TransitionOverlay.level.rawValue > NSWindow.Level.normal.rawValue)
     #expect(TransitionOverlay.level.rawValue < NSWindow.Level.floating.rawValue)
-    let horiz = TransitionOverlay.depthTransform(direction: TransitionDirection(dx: 1, dy: 0), angleDegrees: 4)
-    let vert = TransitionOverlay.depthTransform(direction: TransitionDirection(dx: 0, dy: 1), angleDegrees: 4)
-    #expect(horiz.m11 < 1 && horiz.m22 < 1 && horiz.m13 != 0 && horiz.m23 == 0)
-    #expect(vert.m11 < 1 && vert.m22 < 1 && vert.m23 != 0 && vert.m13 == 0)
 }
 
 @MainActor

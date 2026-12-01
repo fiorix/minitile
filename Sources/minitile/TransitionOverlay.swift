@@ -142,8 +142,7 @@ final class TransitionOverlay: TransitionAnimating {
     /// The position indicator uses `.floating` and must stay above the slide.
     static let level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
     static let curve = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.2, 1)
-    static let pageCornerRadius: CGFloat = 12
-    private static let background = PanelStyle.void.color
+    private static let background = NSColor(white: 0.08, alpha: 1)
     private let panel: NSPanel
     private let outgoing = CALayer(), incoming = CALayer()
     /// Changes whenever the overlay is covered again or ends, so stale completions and captures are ignored.
@@ -167,14 +166,8 @@ final class TransitionOverlay: TransitionAnimating {
         panel.contentView = view
         view.layer?.masksToBounds = true
         view.layer?.backgroundColor = Self.background.cgColor
-        var perspective = CATransform3DIdentity
-        perspective.m34 = -1.0 / 1400.0
-        view.layer?.sublayerTransform = perspective
         for layer in [outgoing, incoming] {
             layer.contentsGravity = .resize
-            layer.cornerRadius = Self.pageCornerRadius
-            layer.cornerCurve = .continuous
-            layer.masksToBounds = true
             view.layer?.addSublayer(layer)
         }
     }
@@ -188,7 +181,6 @@ final class TransitionOverlay: TransitionAnimating {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in [outgoing, incoming] {
-            layer.transform = CATransform3DIdentity
             layer.frame = CGRect(origin: .zero, size: screen.visibleFrame.size)
             layer.contentsScale = screen.backingScaleFactor
         }
@@ -203,10 +195,6 @@ final class TransitionOverlay: TransitionAnimating {
         CATransaction.setDisableActions(true)
         outgoing.removeAllAnimations()
         incoming.removeAllAnimations()
-        outgoing.transform = CATransform3DIdentity
-        incoming.transform = CATransform3DIdentity
-        outgoing.cornerRadius = 0
-        incoming.cornerRadius = Self.pageCornerRadius
         outgoing.contents = image
         outgoing.position = rest
         outgoing.isHidden = false
@@ -218,19 +206,7 @@ final class TransitionOverlay: TransitionAnimating {
         return generation
     }
 
-    /// 3D depth-valley transform for a sliding or bouncing page (`recess` < 1 pulls back slightly in Z).
-    static func depthTransform(direction: TransitionDirection, angleDegrees: CGFloat, scale: CGFloat = 0.968) -> CATransform3D {
-        let radians = angleDegrees * .pi / 180
-        var t = CATransform3DMakeScale(scale, scale, 1)
-        if direction.dx != 0 {
-            t = CATransform3DRotate(t, CGFloat(direction.dx) * radians, 0, 1, 0)
-        } else if direction.dy != 0 {
-            t = CATransform3DRotate(t, CGFloat(-direction.dy) * radians, 1, 0, 0)
-        }
-        return t
-    }
-
-    /// Slide `image` out through a subtle 3D depth valley with a void seam; `arrive` fills the incoming layer.
+    /// Slide `image` out with a dark incoming half; `arrive` fills it once the new page is captured.
     func slide(from image: CGImage, direction: TransitionDirection, duration: TimeInterval) -> Int {
         let generation = cover(image)
         let shift = TransitionGeometry.shift(direction, size: size)
@@ -238,14 +214,10 @@ final class TransitionOverlay: TransitionAnimating {
         let out = CGPoint(x: rest.x + shift.width, y: rest.y + shift.height)
         let start = CGPoint(x: rest.x - shift.width, y: rest.y - shift.height)
         awaitingIncoming = true
-        let outMid = Self.depthTransform(direction: direction, angleDegrees: -3.8)
-        let inMid = Self.depthTransform(direction: direction, angleDegrees: 3.8)
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in MainActor.assumeIsolated { self?.end(generation) } }
-        move(outgoing, from: rest, to: out, transforms: [CATransform3DIdentity, outMid, outMid],
-             radii: [0, Self.pageCornerRadius, Self.pageCornerRadius], duration: duration)
-        move(incoming, from: start, to: rest, transforms: [inMid, inMid, CATransform3DIdentity],
-             radii: [Self.pageCornerRadius, Self.pageCornerRadius, 0], duration: duration)
+        move(outgoing, from: rest, to: out, duration: duration)
+        move(incoming, from: start, to: rest, duration: duration)
         CATransaction.commit()
         return generation
     }
@@ -259,70 +231,34 @@ final class TransitionOverlay: TransitionAnimating {
         CATransaction.commit()
     }
 
-    /// Shift 5% the way a slide would start with a subtle 3D hinged rebound, then spring back.
+    /// Shift 5% the way a slide would start, then spring back.
     func bounce(_ image: CGImage, direction: TransitionDirection, duration: TimeInterval) {
         let generation = cover(image)
         let shift = TransitionGeometry.shift(direction, size: size)
         let rest = rest
-        let timing = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
-
-        let posAnim = CAKeyframeAnimation(keyPath: "position")
-        posAnim.values = [rest, CGPoint(x: rest.x + shift.width * 0.05, y: rest.y + shift.height * 0.05), rest].map { NSValue(point: $0) }
-        posAnim.keyTimes = [0, 0.35, 1]
-        posAnim.timingFunctions = timing
-        posAnim.duration = duration
-
-        let tilt = Self.depthTransform(direction: direction, angleDegrees: -4.2, scale: 0.985)
-        let tiltAnim = CAKeyframeAnimation(keyPath: "transform")
-        tiltAnim.values = [CATransform3DIdentity, tilt, CATransform3DIdentity].map { NSValue(caTransform3D: $0) }
-        tiltAnim.keyTimes = [0, 0.35, 1]
-        tiltAnim.timingFunctions = timing
-        tiltAnim.duration = duration
-
-        let radiusAnim = CAKeyframeAnimation(keyPath: "cornerRadius")
-        radiusAnim.values = [0, Self.pageCornerRadius, 0]
-        radiusAnim.keyTimes = [0, 0.35, 1]
-        radiusAnim.timingFunctions = timing
-        radiusAnim.duration = duration
-
+        let animation = CAKeyframeAnimation(keyPath: "position")
+        animation.values = [rest, CGPoint(x: rest.x + shift.width * 0.05, y: rest.y + shift.height * 0.05), rest].map { NSValue(point: $0) }
+        animation.keyTimes = [0, 0.35, 1]
+        animation.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+        animation.duration = duration
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in MainActor.assumeIsolated { self?.end(generation) } }
-        outgoing.add(posAnim, forKey: "bounce")
-        outgoing.add(tiltAnim, forKey: "bounceTransform")
-        outgoing.add(radiusAnim, forKey: "bounceCornerRadius")
+        outgoing.add(animation, forKey: "bounce")
         CATransaction.commit()
     }
 
-    private func move(_ layer: CALayer, from: CGPoint, to: CGPoint, transforms: [CATransform3D], radii: [CGFloat], duration: TimeInterval) {
+    private func move(_ layer: CALayer, from: CGPoint, to: CGPoint, duration: TimeInterval) {
         let animation = CABasicAnimation(keyPath: "position")
         animation.fromValue = NSValue(point: from)
         animation.toValue = NSValue(point: to)
         animation.duration = duration
         animation.timingFunction = Self.curve
-
-        let timing = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
-        let depth = CAKeyframeAnimation(keyPath: "transform")
-        depth.values = transforms.map { NSValue(caTransform3D: $0) }
-        depth.keyTimes = [0, 0.45, 1]
-        depth.timingFunctions = timing
-        depth.duration = duration
-
-        let corners = CAKeyframeAnimation(keyPath: "cornerRadius")
-        corners.values = radii
-        corners.keyTimes = [0, 0.45, 1]
-        corners.timingFunctions = timing
-        corners.duration = duration
-
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.position = to
-        layer.transform = transforms.last ?? CATransform3DIdentity
-        layer.cornerRadius = radii.last ?? 0
         layer.isHidden = false
         CATransaction.commit()
         layer.add(animation, forKey: "slide")
-        layer.add(depth, forKey: "slideDepth")
-        layer.add(corners, forKey: "slideCorners")
     }
 
     func end(_ generation: Int) {
@@ -334,8 +270,6 @@ final class TransitionOverlay: TransitionAnimating {
         CATransaction.setDisableActions(true)
         outgoing.removeAllAnimations()
         incoming.removeAllAnimations()
-        outgoing.transform = CATransform3DIdentity
-        incoming.transform = CATransform3DIdentity
         outgoing.contents = nil
         incoming.contents = nil
         CATransaction.commit()

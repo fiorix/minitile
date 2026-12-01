@@ -288,28 +288,24 @@ struct GridPainter {
         }
     }
 
-    /// The focused tile and the selected one are highlighted as Z-lifted focal-accent squircle slabs; their icons alone
-    /// are drawn at full opacity, shifted onto the elevated top face.
+    /// The focused tile and the selected one get a cyan glass tint fill, crisp focal rim and full-opacity icon; the
+    /// shown page gets a calm unfilled cyan rim.
     func draw(_ miniature: GridMiniature, in cell: NSRect, current: Bool, litCell: Bool = false, selected: WindowID? = nil,
               dimmed: WindowID? = nil) {
         let s = metrics.scale
+        let empty = miniature.empty && !current && !litCell
+        let fill = litCell ? PanelStyle.highlightFill : current ? PanelStyle.shownPageFill : empty ? PanelStyle.emptyPageFill : PanelStyle.pageFill
         let outline = litCell ? PanelStyle.highlight : current ? PanelStyle.shownPage : miniature.empty ? PanelStyle.emptyPage : PanelStyle.page
-        Self.pageWell(cell, radius: PanelStyle.pageRadius * s, stroke: outline, empty: miniature.empty && !current && !litCell)
+        Self.pageCard(cell, radius: PanelStyle.pageRadius * s, fill: fill, stroke: outline)
 
-        // Draw unhighlighted tiles first so the Z-lifted highlighted slab hovers cleanly above neighbours.
-        let ordered = miniature.tiles.sorted { lhs, rhs in
-            let lLit = lhs.window != dimmed && (lhs.focused || lhs.window == selected)
-            let rLit = rhs.window != dimmed && (rhs.focused || rhs.window == selected)
-            return !lLit && rLit
-        }
-        for tile in ordered {
+        for tile in miniature.tiles {
             guard let frame = tile.frame else { continue }
             let rect = GridIndicatorGeometry.tileRect(frame, area: area, cell: cell)
             let isDimmed = tile.window == dimmed
             let highlighted = !isDimmed && (tile.focused || tile.window == selected)
-            let topFace = Self.tileSlab(rect, radius: PanelStyle.tileRadius * s, highlighted: highlighted, scale: s)
+            Self.tileCard(rect, radius: PanelStyle.tileRadius * s, highlighted: highlighted)
             if !tile.placeholder {
-                icon(tile.pid, in: GridIndicatorGeometry.iconRect(tile: topFace, range: metrics.icon),
+                icon(tile.pid, in: GridIndicatorGeometry.iconRect(tile: rect, range: metrics.icon),
                      fraction: isDimmed ? PanelStyle.reservedOpacity : highlighted ? 1 : PanelStyle.iconOpacity)
             }
         }
@@ -326,8 +322,10 @@ struct GridPainter {
     func dragIcon(_ pid: Int32, at point: CGPoint, scale s: CGFloat) {
         let side = (18 * s).rounded()
         let rect = NSRect(x: (point.x - side / 2).rounded(), y: (point.y - side / 2).rounded(), width: side, height: side)
-        let face = Self.tileSlab(rect.insetBy(dx: -2 * s, dy: -2 * s), radius: 5 * s, highlighted: true, scale: s * 0.6)
-        icon(pid, in: face.insetBy(dx: 2 * s, dy: 2 * s), fraction: 1)
+        let pad = rect.insetBy(dx: -2 * s, dy: -2 * s)
+        Self.plate(pad, radius: 5 * s, fill: PanelStyle.plateFill, stroke: PanelStyle.highlight)
+        Self.tileCard(pad, radius: 5 * s, highlighted: true)
+        icon(pid, in: rect, fraction: 1)
     }
 
     private func badge(_ count: Int, cell: NSRect) {
@@ -349,38 +347,27 @@ struct GridPainter {
             let isDimmed = floater.window == dimmed
             let chosen = !isDimmed && floater.window == selected
             if chosen {
-                let face = Self.tileSlab(rect.insetBy(dx: -1.5 * s, dy: -1.5 * s), radius: 4 * s, highlighted: true, scale: s * 0.5)
-                icon(floater.pid, in: face.insetBy(dx: 1.5 * s, dy: 1.5 * s), fraction: 1)
+                Self.tileCard(rect.insetBy(dx: -1.5 * s, dy: -1.5 * s), radius: 4 * s, highlighted: true)
+                icon(floater.pid, in: rect, fraction: 1)
             } else {
                 icon(floater.pid, in: rect, fraction: isDimmed ? PanelStyle.reservedOpacity : PanelStyle.iconOpacity)
             }
         }
     }
 
-    /// The switcher's apps row: a floating 3D Dock capsule with a curved lower bevel lip, lifting the selected app in
-    /// the focal accent.
+    /// The switcher's apps row: a flat Dock-style translucent glass capsule, highlighting the selected app in place.
     func shelf(_ pids: [Int32], geometry: GridIndicatorGeometry, selected: Int32?) {
         let s = metrics.scale
         guard let plate = geometry.shelfPlate else { return }
         let dock = plate.insetBy(dx: -3 * s, dy: -s)
         let dockRadius = min(dock.height / 2, 12 * s)
-        let lip = dock.offsetBy(dx: 0, dy: 2 * s)
-        PanelStyle.void.opacity(0.96).color.setFill()
-        Squircle.path(lip, radius: dockRadius).fill()
-        Stroke(paint: PanelStyle.wire.opacity(0.32), width: 0.75).draw(inside: lip, radius: dockRadius)
-
-        let topPath = Squircle.path(dock, radius: dockRadius)
-        PanelStyle.plateFill.color.setFill()
-        topPath.fill()
-        NSGradient(starting: PanelStyle.wire.opacity(0.14).color, ending: PanelStyle.void.opacity(0.92).color)?.draw(in: topPath, angle: 90)
-        PanelStyle.plate.draw(inside: dock, radius: dockRadius)
+        Self.plate(dock, radius: dockRadius, fill: PanelStyle.shelfFill, stroke: PanelStyle.plate, specularTop: true)
 
         for (pid, rect) in zip(pids, geometry.shelfRects) {
             let chosen = pid == selected
             if chosen {
-                let pad = rect.insetBy(dx: -2 * s, dy: -2 * s)
-                let face = Self.tileSlab(pad, radius: 6 * s, highlighted: true, scale: s * 0.75, lift: CGPoint(x: 0, y: -3 * s))
-                icon(pid, in: face.insetBy(dx: 2 * s, dy: 2 * s), fraction: 1)
+                Self.tileCard(rect.insetBy(dx: -2 * s, dy: -2 * s), radius: 6 * s, highlighted: true)
+                icon(pid, in: rect, fraction: 1)
             } else {
                 icon(pid, in: rect, fraction: PanelStyle.iconOpacity)
             }
@@ -393,148 +380,52 @@ struct GridPainter {
             image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: fraction, respectFlipped: true,
                        hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)])
         } else {
-            PanelStyle.wire.opacity(0.38 * fraction).color.setFill()
+            PanelStyle.wire.opacity(0.28 * fraction).color.setFill()
             Squircle.path(rect.insetBy(dx: 1, dy: 1), radius: rect.width * 0.225).fill()
         }
     }
 
-    static func plate(_ rect: NSRect, radius: CGFloat, fill: Paint, stroke: Stroke) {
+    static func plate(_ rect: NSRect, radius: CGFloat, fill: Paint, stroke: Stroke, specularTop: Bool = false) {
         let path = Squircle.path(rect, radius: radius)
         fill.color.setFill()
         path.fill()
+        if specularTop, rect.width > 8, rect.height > 8 {
+            NSGraphicsContext.saveGraphicsState()
+            NSRect(x: rect.minX + radius * 0.45, y: rect.minY, width: max(0, rect.width - radius * 0.9), height: 2).clip()
+            Stroke(paint: PanelStyle.specular, width: 0.75).draw(inside: rect.insetBy(dx: 0.5, dy: 0.5), radius: max(1, radius - 0.5))
+            NSGraphicsContext.restoreGraphicsState()
+        }
         stroke.draw(inside: rect, radius: radius)
     }
 
-    static func capsulePlate(_ rect: NSRect, fill: Paint, stroke: Stroke, gradientTop: Paint? = nil, gradientBottom: Paint? = nil) {
+    static func capsulePlate(_ rect: NSRect, fill: Paint, stroke: Stroke) {
         let path = Squircle.capsule(rect)
         fill.color.setFill()
         path.fill()
-        if let gradientTop, let gradientBottom {
-            NSGradient(starting: gradientTop.color, ending: gradientBottom.color)?.draw(in: path, angle: 90)
-        }
         stroke.draw(inside: rect, radius: min(rect.width, rect.height) / 2)
     }
 
-    /// A concave CNC-milled rounded dark glass basin for a page miniature.
-    static func pageWell(_ rect: NSRect, radius: CGFloat, stroke: Stroke, empty: Bool = false) {
+    /// A flat layered glass card for a page miniature.
+    static func pageCard(_ rect: NSRect, radius: CGFloat, fill: Paint, stroke: Stroke) {
         guard rect.width > 2, rect.height > 2 else { return }
-        let outer = Squircle.path(rect, radius: radius)
-        PanelStyle.well.opacity(empty ? 0.42 : 0.82).color.setFill()
-        outer.fill()
-
-        let wall = min(3, min(rect.width, rect.height) * 0.08)
-        let floor = rect.insetBy(dx: wall, dy: wall)
-        let floorRadius = max(1.5, radius - wall)
-        NSGraphicsContext.saveGraphicsState()
-        outer.addClip()
-        Stroke(paint: PanelStyle.void.opacity(empty ? 0.30 : 0.58), width: 2.4).draw(Squircle.path(rect.offsetBy(dx: 1, dy: 1.5), radius: radius))
-        if !empty, floor.width > 12, floor.height > 12 {
-            let grid = NSBezierPath()
-            for step in 1..<4 {
-                let x = rect.minX + rect.width * CGFloat(step) / 4
-                grid.move(to: NSPoint(x: x, y: rect.minY))
-                grid.line(to: NSPoint(x: x, y: rect.maxY))
-            }
-            for step in 1..<3 {
-                let y = rect.minY + rect.height * CGFloat(step) / 3
-                grid.move(to: NSPoint(x: rect.minX, y: y))
-                grid.line(to: NSPoint(x: rect.maxX, y: y))
-            }
-            Stroke(paint: PanelStyle.wire.opacity(0.07), width: 0.5).draw(grid)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-
-        Stroke(paint: PanelStyle.wire.opacity(empty ? 0.10 : 0.18), width: 0.5).draw(inside: floor, radius: floorRadius)
-        stroke.draw(inside: rect, radius: radius)
+        plate(rect, radius: radius, fill: fill, stroke: stroke)
     }
 
-    /// A 2.5D continuous-squircle window slab. When `highlighted`, lifts up-left in Z on a smooth cylindrical focal
-    /// accent skirt and returns the elevated top-face rect.
-    @discardableResult
-    static func tileSlab(_ rect: NSRect, radius: CGFloat, highlighted: Bool, scale s: CGFloat = 1, lift customLift: CGPoint? = nil) -> NSRect {
-        guard rect.width > 2, rect.height > 2 else { return rect }
-        if highlighted {
-            let lift = customLift ?? CGPoint(x: -1.8 * s, y: -2.5 * s)
-            let basePath = Squircle.path(rect, radius: radius)
-            PanelStyle.accentBloom.opacity(0.22).color.setFill()
-            basePath.fill()
-            Stroke(paint: PanelStyle.accent.opacity(0.45), width: 0.7).draw(inside: rect, radius: radius)
-
-            let steps = 10
-            for step in 1..<steps {
-                let t = CGFloat(step) / CGFloat(steps)
-                let sliceRect = rect.offsetBy(dx: lift.x * t, dy: lift.y * t)
-                let slicePath = Squircle.path(sliceRect, radius: radius)
-                PanelStyle.accentBloom.opacity(0.05).color.setFill()
-                slicePath.fill()
-                let rim = step == steps / 2 ? PanelStyle.accentCore.opacity(0.28) : PanelStyle.accent.opacity(0.10 + 0.08 * t)
-                Stroke(paint: rim, width: 1.1).draw(slicePath)
-            }
-
-            let topRect = rect.offsetBy(dx: lift.x, dy: lift.y)
-            let topPath = Squircle.path(topRect, radius: radius)
-            PanelStyle.void.opacity(0.80).color.setFill()
-            topPath.fill()
-            NSGradient(starting: PanelStyle.accent.opacity(0.30).color, ending: PanelStyle.accentBloom.opacity(0.16).color)?
-                .draw(in: topPath, angle: 115)
-            if topRect.width > 6, topRect.height > 6 {
-                Stroke(paint: PanelStyle.accentCore.opacity(0.34), width: 0.5)
-                    .draw(inside: topRect.insetBy(dx: 1.8, dy: 1.8), radius: max(1, radius - 1.8))
-            }
-            PanelStyle.highlight.draw(inside: topRect, radius: radius)
-            return topRect
-        } else {
-            let depth = CGPoint(x: min(2.2, 1.0 * s), y: min(3.0, 1.4 * s))
-            for step in [1.0, 0.5] as [CGFloat] {
-                let slice = rect.offsetBy(dx: depth.x * step, dy: depth.y * step)
-                let slicePath = Squircle.path(slice, radius: radius)
-                PanelStyle.void.opacity(0.42).color.setFill()
-                slicePath.fill()
-                Stroke(paint: PanelStyle.wire.opacity(0.18 * (1.2 - 0.4 * step)), width: 0.6).draw(slicePath)
-            }
-            let topPath = Squircle.path(rect, radius: radius)
-            PanelStyle.void.opacity(0.76).color.setFill()
-            topPath.fill()
-            NSGradient(starting: PanelStyle.wire.opacity(0.14).color, ending: PanelStyle.void.opacity(0.82).color)?
-                .draw(in: topPath, angle: 105)
-            PanelStyle.tile.draw(inside: rect, radius: radius)
-            return rect
-        }
+    /// A flat concentric-squircle window tile inside a page card.
+    static func tileCard(_ rect: NSRect, radius: CGFloat, highlighted: Bool) {
+        guard rect.width > 2, rect.height > 2 else { return }
+        plate(rect, radius: radius, fill: highlighted ? PanelStyle.highlightFill : PanelStyle.tileFill,
+              stroke: highlighted ? PanelStyle.highlight : PanelStyle.tile, specularTop: true)
     }
 
-    /// The tint, cool glass sheen, concentric inner bevel and border over a panel's blurred backdrop.
-    static func background(_ bounds: NSRect, radius: CGFloat = PanelStyle.radius) {
-        let hull = Squircle.path(bounds, radius: radius)
-        PanelStyle.tint.color.setFill()
-        hull.fill()
-        NSGradient(starting: PanelStyle.wire.opacity(0.09).color, ending: PanelStyle.skyBloom.opacity(0.03).color)?
-            .draw(in: hull, angle: 108)
-        if bounds.width > 12, bounds.height > 12 {
-            let inset: CGFloat = 3
-            Stroke(paint: PanelStyle.wire.opacity(0.15), width: 0.5).draw(inside: bounds.insetBy(dx: inset, dy: inset),
-                                                                          radius: max(2, radius - inset))
-            NSGraphicsContext.saveGraphicsState()
-            NSRect(x: bounds.minX + radius * 0.6, y: bounds.minY, width: max(0, bounds.width - radius * 1.2), height: 3).clip()
-            Stroke(paint: PanelStyle.ink.opacity(0.38), width: 1.0).draw(inside: bounds.insetBy(dx: 0.8, dy: 0.8),
-                                                                         radius: max(2, radius - 0.8))
-            NSGraphicsContext.restoreGraphicsState()
-        }
-        PanelStyle.border.draw(inside: bounds, radius: radius)
-    }
-
-    /// A monitor marker in unlit wire (unless hovered as a switcher drop target, where it lights in the focal accent):
-    /// a rounded mini-display squircle on a stand, a chevron pointing out of the panel, and the display's name.
+    /// A monitor marker in unlit slate wire (or highlighted in cyan when hovered as a switcher drop target): a rounded
+    /// mini-display on a stand, a chevron pointing out of the panel, and the display's name.
     static func marker(_ marker: MonitorMarker, geometry: GridIndicatorGeometry, lit: Bool = false) {
         let s = geometry.metrics.scale, parts = geometry.marker(marker.side)
         let stroke = lit ? PanelStyle.highlight : PanelStyle.marker
         let glyph = parts.screen, screen = NSRect(x: glyph.minX, y: glyph.minY, width: glyph.width, height: (9 * s).rounded())
-        if !lit {
-            PanelStyle.wire.opacity(0.08).color.setFill()
-            Squircle.path(screen, radius: 2.2 * s).fill()
-        } else {
-            PanelStyle.accent.opacity(0.18).color.setFill()
-            Squircle.path(screen, radius: 2.2 * s).fill()
-        }
+        (lit ? PanelStyle.highlightFill : PanelStyle.wire.opacity(0.08)).color.setFill()
+        Squircle.path(screen, radius: 2.2 * s).fill()
         stroke.draw(inside: screen, radius: 2.2 * s)
         let base = glyph.maxY - stroke.width / 2, stand = NSBezierPath()
         stand.move(to: NSPoint(x: glyph.midX, y: screen.maxY))
@@ -557,7 +448,7 @@ struct GridPainter {
         chevron.lineJoinStyle = .round
         stroke.draw(chevron)
         let sideways = marker.side == .left || marker.side == .right
-        text(marker.name, rect: parts.name, size: 9 * s, color: lit ? PanelStyle.accentCore : PanelStyle.dim,
+        text(marker.name, rect: parts.name, size: 9 * s, color: lit ? PanelStyle.neonCore : PanelStyle.dim,
              alignment: sideways ? .center : .left, monospaced: true)
     }
 
@@ -573,11 +464,11 @@ struct GridPainter {
         if current {
             let pillW = min(rect.width, max(rect.height * 1.4, CGFloat(string.count) * size * 0.72 + size * 0.9))
             let pill = NSRect(x: rect.midX - pillW / 2, y: rect.midY - rect.height / 2, width: pillW, height: rect.height)
-            capsulePlate(pill, fill: PanelStyle.plateFill, stroke: Stroke(paint: PanelStyle.accent.opacity(0.75), width: 0.8),
-                         gradientTop: PanelStyle.accent.opacity(0.20), gradientBottom: PanelStyle.accentBloom.opacity(0.10))
+            capsulePlate(pill, fill: PanelStyle.shownPageFill,
+                         stroke: Stroke(paint: PanelStyle.neon.opacity(dark: 0.55, light: 0.50), width: 0.75))
         }
         text(string, rect: rect, size: size, weight: current ? .semibold : .regular,
-             color: current ? PanelStyle.accentCore : PanelStyle.dim, alignment: .center, monospaced: true)
+             color: current ? PanelStyle.neonCore : PanelStyle.dim, alignment: .center, monospaced: true)
     }
 
     static func text(_ string: String, rect: NSRect, size: CGFloat, weight: NSFont.Weight = .regular, color: Paint = PanelStyle.ink,
@@ -614,7 +505,6 @@ final class GridIndicatorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let geometry = GridIndicatorGeometry(content: content)
-        GridPainter.background(bounds)
         for marker in content.markers { GridPainter.marker(marker, geometry: geometry) }
         GridPainter.inner(at: geometry.inset) { drawInner(geometry) }
     }
@@ -628,8 +518,7 @@ final class GridIndicatorView: NSView {
                          color: PanelStyle.dim, monospaced: true)
         if content.active {
             let pill = NSRect(x: bounds.width - margin - 50 * s, y: 12 * s, width: 50 * s, height: 18 * s)
-            GridPainter.capsulePlate(pill, fill: PanelStyle.plateFill, stroke: PanelStyle.shownPage,
-                                     gradientTop: PanelStyle.neon.opacity(0.20), gradientBottom: PanelStyle.skyBloom.opacity(0.12))
+            GridPainter.capsulePlate(pill, fill: PanelStyle.shownPageFill, stroke: PanelStyle.shownPage)
             GridPainter.text("Active", rect: NSRect(x: pill.minX, y: pill.minY + 3 * s, width: pill.width, height: 13 * s),
                              size: 9.5 * s, weight: .semibold, color: PanelStyle.neonCore, alignment: .center, monospaced: true)
         }

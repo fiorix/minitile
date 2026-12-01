@@ -576,7 +576,6 @@ final class SwitcherView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let geometry = content.geometry
-        GridPainter.background(bounds)
         let litSide: SwitcherDirection? = if case .display(_, let side) = content.drag?.drop { side } else { nil }
         for marker in content.markers {
             GridPainter.marker(marker, geometry: geometry, lit: marker.side == litSide)
@@ -591,30 +590,29 @@ final class SwitcherView: NSView {
     private func drawInner(_ geometry: GridIndicatorGeometry) {
         let s = geometry.metrics.scale, margin = geometry.margin, bounds = NSRect(origin: .zero, size: geometry.inner)
         let width = bounds.width - 2 * margin
-        let headerPlinth = NSRect(x: margin - 4 * s, y: 6 * s, width: width + 8 * s, height: 40 * s)
-        PanelStyle.well.opacity(0.68).color.setFill()
-        Squircle.path(headerPlinth, radius: 10 * s).fill()
-        Stroke(paint: PanelStyle.wire.opacity(0.24), width: 0.65).draw(inside: headerPlinth, radius: 10 * s)
-
-        GridPainter.text(content.app, rect: NSRect(x: margin + 4 * s, y: 10 * s, width: width - 168 * s, height: 17 * s), size: 12 * s,
+        GridPainter.text(content.app, rect: NSRect(x: margin, y: 10 * s, width: width - 164 * s, height: 17 * s), size: 12 * s,
                          weight: .semibold)
         if !content.position.isEmpty {
             let posText = content.position as NSString
             let posW = ceil(posText.size(withAttributes: [.font: PanelStyle.font(size: 9.5 * s, weight: .semibold, monospaced: true)]).width) + 16 * s
-            let posPill = NSRect(x: bounds.width - margin - 4 * s - posW, y: 9 * s, width: posW, height: 17 * s)
-            GridPainter.capsulePlate(posPill, fill: PanelStyle.plateFill, stroke: PanelStyle.highlight,
-                                     gradientTop: PanelStyle.accent.opacity(0.22), gradientBottom: PanelStyle.accentBloom.opacity(0.12))
+            let posPill = NSRect(x: bounds.width - margin - posW, y: 9 * s, width: posW, height: 17 * s)
+            GridPainter.capsulePlate(posPill, fill: PanelStyle.shownPageFill, stroke: PanelStyle.shownPage)
             GridPainter.text(content.position, rect: NSRect(x: posPill.minX, y: posPill.minY + 2.5 * s, width: posPill.width, height: 13 * s),
-                             size: 9.5 * s, weight: .semibold, color: PanelStyle.accentCore, alignment: .center, monospaced: true)
+                             size: 9.5 * s, weight: .semibold, color: PanelStyle.neonCore, alignment: .center, monospaced: true)
         }
         // The display's name shares the title's row, right-aligned under the position, as the indicator's "Active" does.
         let named = content.displayName != nil
-        GridPainter.text(content.title, rect: NSRect(x: margin + 4 * s, y: 28 * s, width: width - (named ? 164 * s : 8 * s), height: 16 * s),
+        GridPainter.text(content.title, rect: NSRect(x: margin, y: 28 * s, width: width - (named ? 160 * s : 0), height: 16 * s),
                          size: 11 * s, color: PanelStyle.dim)
         if let name = content.displayName {
-            GridPainter.text(name, rect: NSRect(x: bounds.width - margin - 154 * s, y: 29 * s, width: 150 * s, height: 16 * s),
+            GridPainter.text(name, rect: NSRect(x: bounds.width - margin - 150 * s, y: 29 * s, width: 150 * s, height: 16 * s),
                              size: 10 * s, color: PanelStyle.dim, alignment: .right, monospaced: true)
         }
+        let rule = NSBezierPath()
+        rule.move(to: CGPoint(x: margin, y: 46 * s))
+        rule.line(to: CGPoint(x: bounds.width - margin, y: 46 * s))
+        PanelStyle.rule.draw(rule)
+
         let painter = GridPainter(area: content.area, metrics: geometry.metrics, icons: icons)
         if let drag = content.drag {
             let selectedTile: WindowID? = if case .swap(let other) = drag.drop { other } else { nil }
@@ -635,7 +633,7 @@ final class SwitcherView: NSView {
                     path.move(to: from)
                     path.line(to: to)
                     path.lineCapStyle = .round
-                    PanelStyle.grab.draw(path)
+                    Stroke(paint: PanelStyle.neonCore, width: 2).draw(path)
                 }
             }
             painter.shelf(content.apps.map(\.pid), geometry: geometry, selected: nil)

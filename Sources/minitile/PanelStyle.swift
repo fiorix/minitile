@@ -1,20 +1,57 @@
 import AppKit
 
-/// An sRGB colour of the brand palette at an opacity.
+/// An sRGB colour, either fixed or adaptive between macOS Dark and Light appearances.
 struct Paint: Equatable {
-    var rgb: UInt32
-    var alpha: CGFloat = 1
+    struct Stop: Equatable {
+        var rgb: UInt32
+        var alpha: CGFloat = 1
 
-    func opacity(_ alpha: CGFloat) -> Paint { Paint(rgb: rgb, alpha: alpha) }
+        var red: CGFloat { CGFloat(rgb >> 16 & 0xff) / 255 }
+        var green: CGFloat { CGFloat(rgb >> 8 & 0xff) / 255 }
+        var blue: CGFloat { CGFloat(rgb & 0xff) / 255 }
+        var color: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
+    }
 
-    var red: CGFloat { CGFloat(rgb >> 16 & 0xff) / 255 }
-    var green: CGFloat { CGFloat(rgb >> 8 & 0xff) / 255 }
-    var blue: CGFloat { CGFloat(rgb & 0xff) / 255 }
-    var color: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
+    var dark: Stop
+    var light: Stop
+
+    init(rgb: UInt32, alpha: CGFloat = 1) {
+        let stop = Stop(rgb: rgb, alpha: alpha)
+        self.dark = stop
+        self.light = stop
+    }
+
+    init(dark: UInt32, light: UInt32, alpha: CGFloat = 1) {
+        self.dark = Stop(rgb: dark, alpha: alpha)
+        self.light = Stop(rgb: light, alpha: alpha)
+    }
+
+    init(dark: Stop, light: Stop) {
+        self.dark = dark
+        self.light = light
+    }
+
+    func opacity(_ alpha: CGFloat) -> Paint {
+        Paint(dark: Stop(rgb: dark.rgb, alpha: alpha), light: Stop(rgb: light.rgb, alpha: alpha))
+    }
+
+    func opacity(dark darkAlpha: CGFloat, light lightAlpha: CGFloat) -> Paint {
+        Paint(dark: Stop(rgb: dark.rgb, alpha: darkAlpha), light: Stop(rgb: light.rgb, alpha: lightAlpha))
+    }
+
+    func resolved(dark isDark: Bool) -> Stop { isDark ? dark : light }
+
+    var color: NSColor {
+        guard dark != light else { return dark.color }
+        let darkStop = dark, lightStop = light
+        return NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? darkStop.color : lightStop.color
+        }
+    }
 }
 
-/// Continuous-corner ("squircle") rounded rectangles and concentric corner-arc hugs, using the same three-cubic-segment
-/// Apple corner spline as `scripts/branding/packaging.mjs`.
+/// Continuous-corner ("squircle") rounded rectangles and stadium capsules, using the same three-cubic-segment Apple
+/// corner spline as `scripts/branding/packaging.mjs`.
 enum Squircle {
     /// How far along each straight edge, in units of `radius`, a continuous corner begins.
     static let limit: CGFloat = 1.52866483
@@ -60,25 +97,6 @@ enum Squircle {
         return path
     }
 
-    /// One concentric continuous-corner arc around `corner` (0 top-right, 1 bottom-right, 2 bottom-left, 3 top-left),
-    /// extending `arm` points past the curve onto both adjacent straight edges.
-    static func cornerArc(_ rect: CGRect, corner: Int, radius: CGFloat, arm: CGFloat) -> NSBezierPath {
-        let short = min(rect.width, rect.height)
-        let r = min(max(0, radius), short / (2 * limit))
-        let reach = limit * r + max(1, arm)
-        let spanX = min(rect.width * 0.44, reach), spanY = min(rect.height * 0.44, reach)
-        let first = (corner == 0 || corner == 2) ? spanX : spanY
-        let second = (corner == 0 || corner == 2) ? spanY : spanX
-        let path = NSBezierPath()
-        path.move(to: point(corner, in: rect, radius: 1, first, 0))
-        path.line(to: point(corner, in: rect, radius: r, limit, 0))
-        appendCorner(path, corner, in: rect, radius: r)
-        path.line(to: point(corner, in: rect, radius: 1, 0, second))
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        return path
-    }
-
     static func capsule(_ rect: CGRect) -> NSBezierPath {
         let r = max(0, min(rect.width, rect.height) / 2)
         let path = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
@@ -88,19 +106,16 @@ enum Squircle {
     }
 }
 
-/// The halo of a lit line, a neon tube's light around its pale core. Its radii are in points at any panel scale, like
-/// a stroke's width.
+/// The soft halo around a lit desktop-overlay line (`preview` and `grab`), whose radii are in points at any scale.
 struct Glow: Equatable {
     var paint: Paint
-    /// Blur radii of the halo's passes, wide to tight. A thin line casts a faint shadow, so one pass is either too dim or
-    /// too tight: the wide one gives the soft light around the line and the tight one its coloured edge.
+    /// Blur radii of the halo's passes, wide to tight.
     var radii: [CGFloat]
 
-    /// How far past its line the halo shows. Core Graphics fades a shadow out at about its blur radius, so a panel that
-    /// leaves this much room past a lit line does not clip the halo.
+    /// How far past its line the halo shows, so a click-through outline panel leaves enough room not to clip it.
     var reach: CGFloat { radii.max() ?? 0 }
 
-    /// Strokes `path` in `core` over the halo, once per pass. The core is opaque, so each pass's halo stays under it.
+    /// Strokes `path` in `core` over the halo, once per pass.
     func light(_ path: NSBezierPath, core: Paint) {
         for radius in radii {
             NSGraphicsContext.saveGraphicsState()
@@ -116,8 +131,7 @@ struct Glow: Equatable {
     }
 
     /// Clips that cover the halo of a continuous-corner line drawn just inside `rect`: one band per edge, the two
-    /// horizontal ones holding the full continuous corners. Core Graphics blurs a shadow only within the clip, so a
-    /// window-sized outline skips blurring its middle; a rect too small to leave a middle is lit whole.
+    /// horizontal ones holding the full continuous corners, so a window-sized outline skips blurring its middle.
     func bands(around rect: NSRect, radius: CGFloat, width: CGFloat) -> [NSRect] {
         let cornerSpan = ceil(Squircle.limit * radius)
         let depth = max(cornerSpan, width) + reach, outer = rect.insetBy(dx: -reach, dy: -reach)
@@ -130,17 +144,16 @@ struct Glow: Equatable {
     }
 }
 
-/// A wireframe line. Its width is in points at any panel scale, so lines stay hairlines when a panel grows or shrinks.
+/// A hairline or state rim. Its width stays in points at any panel scale.
 struct Stroke: Equatable {
     var paint: Paint
     var width: CGFloat
-    /// Only lines that show state are lit; structure stays plain wire.
     var glow: Glow? = nil
 
     /// How far the line's halo shows past it, so a panel drawing the line at its edge can leave room.
     var reach: CGFloat { glow?.reach ?? 0 }
 
-    /// Strokes an open path, such as a chevron or corner-arc hug.
+    /// Strokes an open path, such as a chevron or separator rule.
     func draw(_ path: NSBezierPath) {
         path.lineWidth = width
         if let glow { glow.light(path, core: paint) }
@@ -150,8 +163,7 @@ struct Stroke: Equatable {
         }
     }
 
-    /// Strokes a continuous-corner squircle just inside `rect`, so a tile's line stays clear of its neighbours and a
-    /// cell's of the panel around it.
+    /// Strokes a continuous-corner squircle just inside `rect`, so adjacent tiles and cells stay crisp and separated.
     func draw(inside rect: NSRect, radius: CGFloat) {
         guard rect.width > width, rect.height > width else { return }
         let inset = width / 2, corner = max(0, radius - inset)
@@ -171,66 +183,66 @@ struct Stroke: Equatable {
     }
 }
 
-/// Shared visual tokens for minitile's panels: dark navy + cool steel-blue wireframes (`void` + `wire`), concentric
-/// Apple continuous-corner ("squircle") platters, 2.5D milled page basins and Z-lifted window slabs, and the two-state
-/// neon system (`neon` cyan for resting spatial context, `accent` pink for active focus, selection, drop targets and grab).
+/// Shared Liquid Glass visual tokens for minitile's panels: adaptive macOS glass platters (`NSGlassEffectView`),
+/// concentric continuous-corner squircles, semantic light/dark contrast, and the brand's cyan (`#53e9ff`) and cool
+/// steel-slate (`#7d9cc9` / `#8e9cb4`) accents for highlights and notes.
 enum PanelStyle {
     static let void = Paint(rgb: 0x05070c)
-    static let well = Paint(rgb: 0x04060b)
-    static let wire = Paint(rgb: 0x7d9cc9)
-    static let ink = Paint(rgb: 0xe8f0fc)
-    static let dim = Paint(rgb: 0x8e9cb4)
-    static let skyBloom = Paint(rgb: 0x2d5cff)
+    static let wire = Paint(dark: 0x7d9cc9, light: 0x4d688f)
+    static let ink = Paint(dark: 0xe8f0fc, light: 0x121926)
+    static let dim = Paint(dark: 0x8e9cb4, light: 0x4a5b75)
 
-    /// Resting spatial context (the shown page on view, active display badge, and the framed mark's top bar).
-    static let neon = Paint(rgb: 0x53e9ff)
-    static let neonCore = Paint(rgb: 0xdcfbff)
+    /// Brand cyan (`#53e9ff` in dark appearance, deepened in light appearance for contrast over frosted light glass).
+    static let neon = Paint(dark: 0x53e9ff, light: 0x00749c)
+    static let neonCore = Paint(dark: 0x53e9ff, light: 0x005d7e)
 
-    /// Active focal target in Laser Rose pink (focused/selected window slab, hovered drop target, preview tunnel, grab clamp).
-    static let accent = Paint(rgb: 0xff5599)
-    static let accentCore = Paint(rgb: 0xffe4f0)
-    static let accentBloom = Paint(rgb: 0xc21868)
+    /// Whisper-subtle cool architectural tint blended into `NSGlassEffectView`.
+    static let glassTint = wire.opacity(dark: 0.06, light: 0.04)
+    /// Top inner catchlight on layered glass tiles and keycaps.
+    static let specular = Paint(rgb: 0xffffff).opacity(dark: 0.16, light: 0.68)
+    static let rule = Stroke(paint: wire.opacity(dark: 0.24, light: 0.20), width: 0.5)
 
-    static let glow = Glow(paint: neon.opacity(0.85), radii: [6, 2])
-    static let accentGlow = Glow(paint: accent.opacity(0.88), radii: [6, 2])
-
-    static func lit(width: CGFloat) -> Stroke { Stroke(paint: neonCore, width: width, glow: glow) }
-    static func focal(width: CGFloat) -> Stroke { Stroke(paint: accentCore, width: width, glow: accentGlow) }
-
-    /// Laid over the blurred backdrop.
-    static let tint = void.opacity(0.68)
-    static let border = Stroke(paint: wire.opacity(0.36), width: 0.75)
     static let radius: CGFloat = 24
     /// Room kept between a panel and the edges of its display's usable area; a larger panel is scaled down to fit.
     static let inset: CGFloat = 16
 
-    static let page = Stroke(paint: wire.opacity(0.48), width: 0.8)
-    static let emptyPage = Stroke(paint: wire.opacity(0.22), width: 0.8)
-    static let shownPage = lit(width: 1.1)
-    static let tile = Stroke(paint: wire.opacity(0.55), width: 0.75)
-    static let tileFill = wire.opacity(0.08)
-    /// The focused tile in the indicator, the selection in the switcher and the hovered tile in the drop picker.
-    static let highlight = focal(width: 1.2)
-    static let highlightFill = accent.opacity(0.20)
-    /// Behind the floating badge and tray, the reserved slots' icons, and the switcher's Dock capsule.
-    static let plate = Stroke(paint: wire.opacity(0.52), width: 0.75)
-    static let plateFill = void.opacity(0.94)
-    /// Concentric corner radii at a panel scale of 1 (15 pt page well and 10 pt tile slab at scale 2).
-    static let pageRadius: CGFloat = 7.5
-    static let tileRadius: CGFloat = 5
+    /// Concentric inner corner radii at a panel scale of 1 (14 pt page card and 9 pt tile at scale 2).
+    static let pageRadius: CGFloat = 7
+    static let tileRadius: CGFloat = 4.5
 
-    /// The monitor markers' screen outlines and chevrons, drawn in unlit wire unless hovered as a drop target.
-    static let marker = Stroke(paint: wire.opacity(0.6), width: 1)
+    /// Layered glass page cards: resting `shownPage` gets a crisp unfilled cyan rim, while active `highlight` targets
+    /// get both a cyan glass tint fill and a brighter focal rim.
+    static let page = Stroke(paint: wire.opacity(dark: 0.40, light: 0.32), width: 0.8)
+    static let emptyPage = Stroke(paint: wire.opacity(dark: 0.20, light: 0.16), width: 0.8)
+    static let pageFill = Paint(dark: 0x080e1a, light: 0xffffff).opacity(dark: 0.26, light: 0.38)
+    static let emptyPageFill = Paint(dark: 0x080e1a, light: 0xffffff).opacity(dark: 0.10, light: 0.18)
+    static let shownPage = Stroke(paint: neon.opacity(dark: 0.72, light: 0.68), width: 1.15)
+    static let shownPageFill = neon.opacity(dark: 0.05, light: 0.05)
 
-    static let iconOpacity: CGFloat = 0.75
+    static let tile = Stroke(paint: wire.opacity(dark: 0.46, light: 0.36), width: 0.75)
+    static let tileFill = Paint(dark: 0x8fb0dc, light: 0xffffff).opacity(dark: 0.12, light: 0.56)
+    /// The focused tile in the indicator, the selection in the switcher and the hovered target in the drop picker.
+    static let highlight = Stroke(paint: neonCore, width: 1.5)
+    static let highlightFill = neon.opacity(dark: 0.24, light: 0.16)
+
+    /// Frosted capsules for badges, floating trays, reserved-slot pills, and the switcher's Dock shelf.
+    static let plate = Stroke(paint: wire.opacity(dark: 0.42, light: 0.32), width: 0.75)
+    static let plateFill = Paint(dark: 0x0c1322, light: 0xf4f8fc).opacity(dark: 0.74, light: 0.84)
+    static let shelfFill = Paint(dark: 0x0c1322, light: 0xffffff).opacity(dark: 0.32, light: 0.48)
+
+    /// Monitor markers on multi-display edges: unlit slate wire unless hovered as a switcher drop target.
+    static let marker = Stroke(paint: wire.opacity(dark: 0.72, light: 0.68), width: 1)
+
+    static let iconOpacity: CGFloat = 0.78
     static let reservedOpacity: CGFloat = 0.42
 
-    static let preview = focal(width: 1.5)
-    static let previewFill = accent.opacity(0.08)
-    /// Just outside the preview's pale outline, which alone would vanish over a light window.
-    static let keyline = Stroke(paint: void.opacity(0.55), width: 1)
-    /// Wider than the preview's line, since it has no fill to carry it.
-    static let grab = focal(width: 2)
+    /// Desktop-overlay outlines (`DropPreviewView` and `GrabPanel`) sit directly over arbitrary light or dark windows
+    /// rather than inside a glass platter, so they pair a luminous cyan core with a saturated cyan halo and dark keyline.
+    static let glow = Glow(paint: Paint(rgb: 0x00b8e6, alpha: 0.78), radii: [5, 1.5])
+    static let preview = Stroke(paint: Paint(rgb: 0xdcfbff), width: 1.5, glow: glow)
+    static let previewFill = Paint(rgb: 0x53e9ff, alpha: 0.10)
+    static let keyline = Stroke(paint: void.opacity(0.48), width: 1)
+    static let grab = Stroke(paint: Paint(rgb: 0xdcfbff), width: 2, glow: glow)
 
     /// Labels (indices, counts, positions, chords) are monospaced; other text keeps proportional letters with tabular
     /// digits.
@@ -243,139 +255,79 @@ enum PanelStyle {
         return CGSize(width: max(26 * scale, ceil(text.width) + 14 * scale), height: 26 * scale)
     }
 
-    /// A sculpted 3D continuous-squircle keycap: curved lower skirt, concentric raised dish, and optional lit accent.
-    static func keycap(_ name: String, at origin: CGPoint, scale: CGFloat = 1, accent: Stroke? = nil) {
-        let size = keycapSize(name, scale: scale), rect = CGRect(origin: origin, size: size)
-        let skirtInset = 2.2 * scale
-        let base = CGRect(x: rect.minX, y: rect.minY + skirtInset, width: rect.width, height: max(2, rect.height - skirtInset))
-        let dish = CGRect(x: rect.minX + 1.2 * scale, y: rect.minY, width: max(2, rect.width - 2.4 * scale),
-                          height: max(2, rect.height - 3.2 * scale))
-        let baseRadius = 6.5 * scale, dishRadius = 5.2 * scale
-
-        let basePath = Squircle.path(base, radius: baseRadius)
-        if let accent {
-            let tint = accent.paint == accentCore ? Self.accent : neon
-            let bloom = accent.paint == accentCore ? accentBloom : skyBloom
-            NSGradient(starting: tint.opacity(0.32).color, ending: bloom.opacity(0.42).color)?.draw(in: basePath, angle: 90)
-            accent.draw(inside: base, radius: baseRadius)
-        } else {
-            NSGradient(starting: wire.opacity(0.22).color, ending: void.opacity(0.95).color)?.draw(in: basePath, angle: 90)
-            Stroke(paint: wire.opacity(0.50), width: 0.75).draw(inside: base, radius: baseRadius)
+    /// A flat, translucent Liquid Glass keycap with a continuous-squircle border and subtle top specular catchlight.
+    static func keycap(_ name: String, at origin: CGPoint, scale: CGFloat = 1) {
+        let rect = CGRect(origin: origin, size: keycapSize(name, scale: scale)), radius = 6 * scale
+        let path = Squircle.path(rect, radius: radius)
+        tileFill.color.setFill()
+        path.fill()
+        if rect.width > 6, rect.height > 6 {
+            NSGraphicsContext.saveGraphicsState()
+            NSRect(x: rect.minX + radius * 0.45, y: rect.minY, width: max(0, rect.width - radius * 0.9), height: 2 * scale).clip()
+            Stroke(paint: specular, width: 0.8 * scale).draw(inside: rect.insetBy(dx: 0.5, dy: 0.5), radius: max(1, radius - 0.5))
+            NSGraphicsContext.restoreGraphicsState()
         }
-
-        let dishPath = Squircle.path(dish, radius: dishRadius)
-        void.opacity(0.88).color.setFill()
-        dishPath.fill()
-        if let accent {
-            let tint = accent.paint == accentCore ? Self.accent : neon
-            let bloom = accent.paint == accentCore ? accentBloom : skyBloom
-            NSGradient(starting: tint.opacity(0.22).color, ending: bloom.opacity(0.08).color)?.draw(in: dishPath, angle: 95)
-            Stroke(paint: accent.paint.opacity(0.82), width: 0.65).draw(inside: dish, radius: dishRadius)
-        } else {
-            NSGradient(starting: wire.opacity(0.14).color, ending: wire.opacity(0.03).color)?.draw(in: dishPath, angle: 95)
-            Stroke(paint: wire.opacity(0.40), width: 0.65).draw(inside: dish, radius: dishRadius)
-        }
-
-        let fg = accent?.paint ?? ink
+        plate.draw(inside: rect, radius: radius)
         let text = NSAttributedString(string: name, attributes: [
-            .font: font(size: 10.5 * scale, weight: .medium, monospaced: true), .foregroundColor: fg.color,
+            .font: font(size: 10.5 * scale, weight: .medium, monospaced: true), .foregroundColor: ink.color,
         ])
-        text.draw(at: CGPoint(x: dish.midX - text.size().width / 2, y: dish.midY - text.size().height / 2))
+        text.draw(at: CGPoint(x: rect.midX - text.size().width / 2, y: rect.midY - text.size().height / 2))
     }
 
-    /// Four concentric continuous-corner arc hugs around `rect` (`outerRadius = radius + offset`).
-    static func cornerHugs(around rect: CGRect, radius: CGFloat, offset: CGFloat = 6, arm: CGFloat = 20, stroke: Stroke) {
-        let outer = rect.insetBy(dx: -offset, dy: -offset), outerRadius = radius + offset
-        for corner in 0..<4 {
-            stroke.draw(Squircle.cornerArc(outer, corner: corner, radius: outerRadius, arm: arm))
-        }
-    }
-
-    /// The mark (BRAND.md) in `rect` of a flipped view, on its 40-unit grid: continuous-squircle frame and 2.5D wire
-    /// lower tiles, with the wide cyan top bar Z-lifted over a soft cylindrical glow skirt.
+    /// The flat rounded mark (BRAND.md) in `rect` of a flipped view, on its 40-unit grid: continuous-squircle wire
+    /// frame and lower tiles with the wide top bar lit in cyan.
     static func mark(in rect: CGRect) {
         let unit = rect.width / 40
-        func tileRect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
-            CGRect(x: rect.minX + x * unit, y: rect.minY + y * unit, width: width * unit, height: height * unit)
+        func tile(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, radius: CGFloat = 1.6) -> NSBezierPath {
+            Squircle.path(CGRect(x: rect.minX + x * unit, y: rect.minY + y * unit, width: width * unit, height: height * unit),
+                          radius: radius * unit)
         }
-        let outline = Stroke(paint: wire.opacity(0.62), width: max(0.75, 1.5 * unit))
-        outline.draw(Squircle.path(tileRect(3, 3, 34, 34), radius: 7.2 * unit))
-        for leg in [tileRect(9, 22, 9, 9), tileRect(22, 22, 9, 9)] {
-            let depth = Squircle.path(leg.offsetBy(dx: 0.8 * unit, dy: 1.1 * unit), radius: 1.8 * unit)
-            Stroke(paint: wire.opacity(0.28), width: max(0.5, 1.0 * unit)).draw(depth)
-            wire.opacity(0.08).color.setFill()
-            let face = Squircle.path(leg, radius: 1.8 * unit)
-            face.fill()
-            outline.draw(face)
-        }
-        let baseTop = tileRect(9, 9, 22, 9)
-        let liftedTop = baseTop.offsetBy(dx: -0.7 * unit, dy: -1.0 * unit)
-        let skirt = Squircle.path(baseTop, radius: 2.0 * unit)
-        skyBloom.opacity(0.35).color.setFill()
-        skirt.fill()
-        Stroke(paint: neon.opacity(0.55), width: max(0.6, 1.1 * unit)).draw(skirt)
-
+        let outline = Stroke(paint: wire.opacity(dark: 0.65, light: 0.62), width: max(0.75, 1.5 * unit))
+        for path in [tile(3, 3, 34, 34, radius: 7), tile(9, 22, 9, 9), tile(22, 22, 9, 9)] { outline.draw(path) }
+        let bar = Paint(dark: 0x53e9ff, light: 0x0096c7)
         NSGraphicsContext.saveGraphicsState()
         let halo = NSShadow()
         halo.shadowOffset = .zero
-        halo.shadowBlurRadius = 2.4 * unit
-        halo.shadowColor = neon.opacity(0.85).color
+        halo.shadowBlurRadius = 1.8 * unit
+        halo.shadowColor = bar.opacity(dark: 0.65, light: 0.35).color
         halo.set()
-        neon.color.setFill()
-        Squircle.path(liftedTop, radius: 2.0 * unit).fill()
+        bar.color.setFill()
+        tile(9, 9, 22, 9).fill()
         NSGraphicsContext.restoreGraphicsState()
     }
 }
 
-/// The blurred backdrop behind a panel's drawing, dark whatever the system appearance, masked to the panel's exact
-/// continuous-corner squircle or stadium capsule.
+/// Native macOS Liquid Glass backdrop (`NSGlassEffectView`), adapting automatically to the system Light/Dark appearance.
 @MainActor
-final class PanelBackdrop: NSVisualEffectView {
+final class PanelBackdrop: NSGlassEffectView {
     let content: NSView
-    let cornerRadius: CGFloat
-    private var maskedSize: NSSize = .zero
 
     init(content: NSView, radius: CGFloat = PanelStyle.radius) {
         self.content = content
-        self.cornerRadius = radius
         super.init(frame: NSRect(origin: .zero, size: content.frame.size))
-        appearance = NSAppearance(named: .darkAqua)
-        material = .hudWindow
-        blendingMode = .behindWindow
-        // The panels never become key, so a backdrop following the window's state would never blur.
-        state = .active
+        style = .regular
+        cornerRadius = radius
+        tintColor = PanelStyle.glassTint.color
         content.frame = bounds
         content.autoresizingMask = [.width, .height]
-        addSubview(content)
-        refreshMask()
+        contentView = content
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func layout() {
         super.layout()
-        refreshMask()
-    }
-
-    private func refreshMask() {
-        guard bounds.width > 0, bounds.height > 0, bounds.size != maskedSize else { return }
-        maskedSize = bounds.size
-        let r = cornerRadius
-        maskImage = NSImage(size: bounds.size, flipped: false) { rect in
-            NSColor.black.setFill()
-            Squircle.path(rect, radius: r).fill()
-            return true
-        }
+        if content.frame != bounds { content.frame = bounds }
     }
 }
 
 extension NSWindow {
-    /// Puts `view` over the shared continuous-squircle backdrop and keeps the window dark whatever the system appearance.
+    /// Embeds `view` inside a native Liquid Glass platter (`PanelBackdrop`) following the system appearance.
     func setStyledContent(_ view: NSView, radius: CGFloat = PanelStyle.radius) {
-        appearance = NSAppearance(named: .darkAqua)
+        appearance = nil
         contentView = PanelBackdrop(content: view, radius: radius)
     }
 
-    /// The view a styled panel draws, over its backdrop.
+    /// The view a styled panel draws inside its Liquid Glass platter.
     var styledContent: NSView? { (contentView as? PanelBackdrop)?.content }
 }
