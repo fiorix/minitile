@@ -86,11 +86,24 @@ extension AppDelegate {
         for item in switches where !item.fullscreen { perform(item) }
     }
 
+    /// Bounces any managed display showing its stash back to its visible desktop, suppressing the stash-landing app
+    /// activation and restoring focus to the current shown window once the switch lands.
+    @discardableResult func bounceFromStash() -> Bool {
+        guard displays.bounceFromStash() else { return false }
+        let until = ProcessInfo.processInfo.systemUptime + SpaceSync.activationInterval
+        spaceSwitchedUntil = max(spaceSwitchedUntil, until)
+        stashBouncedUntil = max(stashBouncedUntil, until)
+        if started, let focused = engine.savedState().focus, engine.savedState().pageShown(holding: focused) == true {
+            reconciler?.focus(focused)
+        }
+        return true
+    }
+
     private func perform(_ item: SpaceSwitch) {
         guard csl_switch_space(item.identifier as CFString, item.target, item.current) else {
             logger.error("Could not switch display \(item.identifier, privacy: .public) to Space \(item.target)")
             return
         }
-        spaceSwitchedUntil = ProcessInfo.processInfo.systemUptime + SpaceSync.activationInterval
+        spaceSwitchedUntil = max(spaceSwitchedUntil, ProcessInfo.processInfo.systemUptime + SpaceSync.activationInterval)
     }
 }

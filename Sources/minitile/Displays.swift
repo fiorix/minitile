@@ -190,14 +190,19 @@ final class DisplayCatalog {
         return displays.first { $0.info.id == id }?.spaces.first { $0.fullscreen && spaces.contains($0.id) }?.id
     }
 
-    func bounceFromStash() {
+    /// Switches any managed display showing its stash back to its visible desktop. Returns true when any display was
+    /// on its stash Space.
+    @discardableResult func bounceFromStash() -> Bool {
+        var onStash = false
         for display in displays where display.info.unmanagedReason == nil {
             guard let visible = display.info.visibleSpace, let stash = display.info.stashSpace,
                   csl_current_space(display.identifier as CFString) == stash else { continue }
+            onStash = true
             if !csl_switch_space(display.identifier as CFString, visible, stash) {
                 logger.error("Could not switch display \(display.info.id, privacy: .public) off its stash")
             }
         }
+        return onStash
     }
 
     nonisolated static func windowSpaces(_ id: WindowID) -> [UInt64] {

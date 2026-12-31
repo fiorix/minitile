@@ -147,6 +147,7 @@ extension AppDelegate {
                                 "startup_immediate_stash_handles": .number(Double(startupImmediateHandles)),
                                 "config": .string(paths.config.path), "state": .string(paths.state.path),
                                 "desktop_notice_visible_displays": .number(Double(desktopNotice.visibleCount)),
+                                "secure_input_notice_visible": .bool(secureInputNotice.visible),
                                 "warnings": .array(statusWarnings.titles.map(JSONValue.string))])
             default: return Reply(ok: false, text: "debug spaces|windows|scene|timings|health")
             }

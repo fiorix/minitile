@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let grabPanel = GrabPanel()
     lazy var grabHighlight = GrabHighlight(presenter: grabPanel)
     let desktopNotice = DesktopNotice()
+    let secureInputNotice = SecureInputNotice()
     let transitions = Transitions()
     var screenRecordingRequested = false
     var permissionTimer: Timer?
@@ -97,11 +98,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var inputWaits = InputWaits()
     /// Main-thread time spent in each 30 ms drag-timer tick since launch.
     var dragTicks = TimingCounter()
-    var viewEchoUntil: TimeInterval = 0
+    var viewEcho = ViewChangeEcho()
     /// Displays a command acted on, which the next reconcile puts onto their pages' native Spaces.
     var spaceSync: Set<DisplayID> = []
     /// Until then an activation is macOS's answer to minitile's own Space switch, not a request to show a page.
     var spaceSwitchedUntil: TimeInterval = 0
+    /// Until then an activation for a stashed-only app is macOS's answer to landing on the stash before bouncing back.
+    var stashBouncedUntil: TimeInterval = 0
+    var secureInputActive = false
     /// The window focused in place of one that refused focus; if it refuses too, minitile stops trying.
     var focusFallback: WindowID?
     var lastConfig: String?
@@ -175,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         catch { fail("Config: \(error)"); return }
         startupLog("Config loaded; only_apps: \(engine.config.onlyApps)")
         displays.refresh()
-        displays.bounceFromStash()
+        bounceFromStash()
         let discovery = Discovery(config: engine.config, displays: displays)
         self.discovery = discovery
         let reconciler = Reconciler(discovery: discovery, displays: displays)
@@ -233,6 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let keyboard = KeyboardTap(traceEnabled: ProcessInfo.processInfo.environment["MINITILE_TRACE_KEYS"] == "1") { [weak self] decision, trace, received in
             self?.handleKey(decision, trace: trace, received: received)
         }
+        keyboard.onPointerDown { [weak self] in self?.viewEcho.clearUnfocusedDisplay() }
+        secureInputNotice.isStillEnabled = { csl_secure_input_enabled() }
         keyboard.update(config: engine.config, displays: displays, dragged: nil)
         self.keyboard = keyboard
         updateFrontmost()
@@ -354,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             checksCloseFocus = discovery?.frozen != true
                 && closeFocus.checks(closed: id, owner: state.windows[id]?.info.pid, focus: state.focus,
                                      frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                                     now: now, echoUntil: viewEchoUntil)
+                                     now: now, echoUntil: viewEcho.until)
         }
         if case .windowTabSelected(let previous, let info) = input {
             // Both physical windows' cached geometry is stale once the slot changes hands.
@@ -373,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let argv, GrabCommand.grabs(argv) { grabbing = (argv, before?.focus) }
         let output = engine.handle(input)
         let after = engine.savedState()
+        reconciler?.cancelFocus(unless: after.focus)
         closeFocus.focused(after.focus)
         dragGeneration.update(input, output: output)
         let grab = grabbing.flatMap { GrabCommand(argv: $0.argv, focus: $0.focus, output: output) }
@@ -383,15 +390,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .command = input, output.reply?.ok == true {
             let now = ProcessInfo.processInfo.systemUptime
             let changedView = output.events.contains { $0.type == "page_shown" }
+            let crossed = output.crossed != nil
             let focused = output.actions.contains { if case .focus = $0 { return true }; return false }
-            if ViewChangeEcho.arms(changedView: changedView, oldFocus: before?.focus, after: after) {
-                viewEchoUntil = now + ViewChangeEcho.interval
-            }
-            if changedView || focused {
+            viewEcho.arm(changedView: changedView, crossed: crossed, oldFocus: before?.focus, after: after, now: now)
+            if changedView || crossed || focused {
                 closeFocusRead?.cancel()
                 closeFocusRead = nil
                 closeFocus.command(focus: after.focus, owner: after.focus.flatMap { after.windows[$0]?.info.pid },
-                                   changedView: changedView, now: now)
+                                   changedView: changedView || crossed)
             }
         }
         var plan: [DisplayID: TransitionKind] = [:]
@@ -435,10 +441,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return reply
     }
 
-    /// A focus report from discovery, minus echoes of a command having just hidden the reported window.
+    /// A focus report from discovery, minus echoes of a command having just hidden the reported window or left another
+    /// display intentionally unfocused.
     func focusReported(_ id: WindowID?) {
         let now = ProcessInfo.processInfo.systemUptime
-        if ViewChangeEcho.ignores(id, state: engine.savedState(), now: now, until: viewEchoUntil) { return }
+        if viewEcho.ignores(id, state: engine.savedState(), now: now) { return }
         handle(.focusChanged(id))
     }
 
@@ -459,8 +466,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Apply a reconcile that waited for a transition capture, with the same ordering as `handle`.
     func commitHeld(_ output: Output) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now < viewEchoUntil { viewEchoUntil = now + ViewChangeEcho.interval }
-        closeFocus.extendHandoff(focus: engine.savedState().focus, now: now)
+        let after = engine.savedState()
+        viewEcho.extend(focus: after.focus, activeDisplay: after.activeDisplay, now: now)
+        reconciler?.cancelFocus(unless: after.focus)
         if discovery?.frozen != true { reconcile(output, held: true) }
         for action in output.actions {
             if case .focus(let id) = action { reconciler?.focus(id) }
@@ -547,6 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edgePanels.stop()
         grabPanel.stop()
         desktopNotice.stop()
+        secureInputNotice.stop()
         transitions.stop()
         cancelNativeTiling()
         permissionTimer?.invalidate(); healthTimer?.invalidate(); dragTimer?.invalidate(); appearanceTimer?.invalidate(); switcherPressTimer?.invalidate(); displayWork?.cancel(); activationFocusRead?.cancel(); closeFocusRead?.cancel()

@@ -28,18 +28,99 @@ enum ReconcilePlan {
     }
 }
 
-/// Right after a command changes the shown page, the app that was frontmost can still report the window minitile
-/// just hid as focused. Following that report would undo the navigation, so it is treated as an echo.
-enum ViewChangeEcho {
+/// Right after a command changes a display's shown page, crosses displays, or hides the focused window, the formerly
+/// frontmost app can still report the hidden window (or another visible window on another display when the command left
+/// the active display unfocused) as focused. Following that report would undo the navigation or teleport `activeDisplay`.
+struct ViewChangeEcho: Equatable {
     static let interval: TimeInterval = 1.2
+    private(set) var until: TimeInterval = 0
+    /// The display left without focus by a command (an empty page or crossing onto one), guarded against automatic
+    /// cross-display focus transfers from macOS until a real pointer click, genuine external activation, or new focus.
+    private(set) var unfocusedDisplay: DisplayID?
 
-    static func arms(changedView: Bool, oldFocus: WindowID?, after: SavedState) -> Bool {
-        changedView || oldFocus.map { after.pageShown(holding: $0) == false } == true
+    init(until: TimeInterval = 0, unfocusedDisplay: DisplayID? = nil) {
+        self.until = until
+        self.unfocusedDisplay = unfocusedDisplay
     }
 
-    static func ignores(_ id: WindowID?, state: SavedState, now: TimeInterval, until: TimeInterval) -> Bool {
-        guard now < until, let id else { return false }
-        return state.pageShown(holding: id) == false
+    static func arms(changedView: Bool, crossed: Bool = false, oldFocus: WindowID?, after: SavedState) -> Bool {
+        changedView || crossed || oldFocus.map { after.pageShown(holding: $0) == false } == true
+    }
+
+    mutating func arm(changedView: Bool, crossed: Bool = false, oldFocus: WindowID?, after: SavedState, now: TimeInterval) {
+        guard Self.arms(changedView: changedView, crossed: crossed, oldFocus: oldFocus, after: after) else { return }
+        until = max(until, now + Self.interval)
+        unfocusedDisplay = after.focus == nil ? after.activeDisplay : nil
+    }
+
+    mutating func extend(focus: WindowID?, activeDisplay: DisplayID?, now: TimeInterval) {
+        guard now < until else { return }
+        until = max(until, now + Self.interval)
+        unfocusedDisplay = focus == nil ? activeDisplay : nil
+    }
+
+    /// A real pointer click or genuine external activation lets the user focus another display immediately.
+    mutating func clearUnfocusedDisplay() {
+        unfocusedDisplay = nil
+    }
+
+    mutating func reset() {
+        until = 0
+        unfocusedDisplay = nil
+    }
+
+    func ignores(_ id: WindowID?, state: SavedState, now: TimeInterval) -> Bool {
+        guard let id else { return false }
+        if now < until, state.pageShown(holding: id) == false { return true }
+        if let display = unfocusedDisplay, state.focus == nil, state.activeDisplay == display,
+           let windowDisplay = state.windows[id]?.display, windowDisplay != display {
+            return true
+        }
+        return false
+    }
+}
+
+/// Guards focus execution against WindowServer's asynchronous Space moves: raising or focusing a window while it still
+/// stands on a stash Space (or while its display is showing a stash or transitioning off a fullscreen Space) causes
+/// WindowServer to schedule a Dock desktop switch back to the stash.
+enum FocusReadiness {
+    enum State: Equatable {
+        case ready
+        case wait
+        case abort
+    }
+
+    static let pollInterval: TimeInterval = 0.005
+    static let timeout: TimeInterval = 0.15
+
+    static func check(id: WindowID, fullscreen: Bool, scene: Scene, displays: [DisplayInfo],
+                      windowSpaces: [UInt64], currentSpace: (DisplayID) -> UInt64,
+                      isFullscreenSpace: (UInt64) -> Bool = { _ in false }) -> State {
+        if fullscreen {
+            return displays.contains(where: {
+                $0.unmanagedReason == nil && $0.stashSpace != nil && currentSpace($0.id) == $0.stashSpace
+            }) ? .wait : .ready
+        }
+        guard let (displayID, _) = scene.displays.first(where: { $0.value.visible.contains(id) }),
+              let display = displays.first(where: { $0.id == displayID }),
+              display.unmanagedReason == nil,
+              let visible = display.visibleSpace else {
+            return .abort
+        }
+        let current = currentSpace(displayID)
+        if let stash = display.stashSpace, current == stash { return .wait }
+        if isFullscreenSpace(current) { return .wait }
+        if !windowSpaces.isEmpty, !windowSpaces.contains(visible) { return .wait }
+        return .ready
+    }
+}
+
+/// Right after bouncing a display off its stash Space, macOS can still deliver activation notifications for an app whose
+/// windows live only on the stash. Ignore those so a stash bounce never hijacks the user's current page.
+enum StashBounce {
+    static func ignoresActivation(pid: Int32, state: SavedState, now: TimeInterval, until: TimeInterval) -> Bool {
+        guard now < until else { return false }
+        return !state.hasShownWindow(pid: pid)
     }
 }
 
@@ -65,6 +146,19 @@ extension SavedState {
         }
         return nil
     }
+
+    /// Whether `pid` has a non-hidden, non-minimized, non-ordered-out window on any managed display's shown page.
+    func hasShownWindow(pid: Int32) -> Bool {
+        for display in displays where display.info.unmanagedReason == nil {
+            guard let workspace = display.workspaces.first(where: { $0.id == display.currentWorkspace }),
+                  let page = workspace.pages.first(where: { $0.id == workspace.currentPage }) else { continue }
+            if page.windows.contains(where: { id in
+                guard let window = windows[id] else { return false }
+                return window.info.pid == pid && !window.hidden && !window.info.minimized && !window.info.orderedOut
+            }) { return true }
+        }
+        return false
+    }
 }
 
 enum ActivationFocus {
@@ -81,9 +175,8 @@ enum ActivationFocus {
 /// this fallback and late post-close activations from macOS.
 struct CloseFocus {
     static let clearedInterval: TimeInterval = 1.2
-    static let handoffInterval: TimeInterval = 0.4
     private(set) var cleared: (id: WindowID, until: TimeInterval)?
-    private(set) var target: (window: WindowID, pid: Int32, until: TimeInterval)?
+    private(set) var target: (window: WindowID, pid: Int32)?
     /// Set when a command leaves the view on an empty page (`focus == nil`), so a later close does not pull the user
     /// off the empty page they chose. Cleared once a window gets focus.
     private(set) var holdsUnfocusedView = false
@@ -112,17 +205,11 @@ struct CloseFocus {
         cleared = id.map { ($0, now + Self.clearedInterval) }
     }
 
-    mutating func command(focus: WindowID?, owner: Int32?, changedView: Bool, now: TimeInterval) {
+    mutating func command(focus: WindowID?, owner: Int32?, changedView: Bool) {
         cleared = nil
         if changedView { holdsUnfocusedView = focus == nil }
-        if let focus, let owner { target = (focus, owner, now + Self.handoffInterval) }
+        if let focus, let owner { target = (focus, owner) }
         else if changedView { target = nil }
-    }
-
-    mutating func extendHandoff(focus: WindowID?, now: TimeInterval) {
-        if let current = target, current.window == focus {
-            target = (current.window, current.pid, max(current.until, now + Self.handoffInterval))
-        }
     }
 
     mutating func focused(_ id: WindowID?) {
@@ -150,15 +237,16 @@ struct CloseFocus {
         return id.map(Step.follow) ?? .fallback
     }
 
-    /// Guards user navigation against macOS's delayed app activation after a window or app closes.
+    /// Guards user navigation against macOS's delayed app activation after a window or app closes. Without a recent
+    /// close, external activations are accepted so user clicks and app launches are never fought.
     func activation(pid: Int32, focus: WindowID?, holding: Bool, now: TimeInterval, echoUntil: TimeInterval) -> Activation {
         let postCloseEcho = now < echoUntil && now < closeEchoUntil
-        if let target, focus == target.window, holding || now < target.until || postCloseEcho {
+        guard postCloseEcho else { return .accept }
+        if let target, focus == target.window {
             if pid == target.pid { return .ignore }
             return holding ? .ignore : .refocus(target.window)
         }
-        if postCloseEcho { return focus.map(Activation.refocus) ?? .skipPageShow }
-        return .accept
+        return focus.map(Activation.refocus) ?? .skipPageShow
     }
 
     /// An app with no focused window answers the AX read with no value. Other focus reads keep that as unknown, but a
@@ -221,7 +309,9 @@ final class Reconciler {
     private var suppression: [WindowID: TimeInterval] = [:]
     private var ownFocus = FocusEchoes()
     private var focusRead: DispatchWorkItem?
-    private var pendingFocus: WindowID?
+    private var focusReadTarget: WindowID?
+    private var pendingFocus: (id: WindowID, deadline: TimeInterval)?
+    private var focusWork: DispatchWorkItem?
     /// The reread once a focus action's echo interval ends: the window minitile focused and the app's focus then.
     var focusSettled: ((_ target: WindowID, _ reported: WindowID?) -> Void)?
     private(set) var lastFocusMilliseconds = 0.0
@@ -231,26 +321,38 @@ final class Reconciler {
     private(set) var activationTimings: [ActivationTiming] = []
     var submitSpaceMove: (SpaceMove) -> Bool = { csl_move_windows($0.windows, $0.windows.count, $0.space) }
     var readWindowSpaces: (WindowID) -> [UInt64] = DisplayCatalog.windowSpaces
+    var readCurrentSpace: (String) -> UInt64 = { csl_current_space($0 as CFString) }
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var scheduleWork: (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> DispatchWorkItem = { delay, action in
+        let work = DispatchWorkItem { MainActor.assumeIsolated { action() } }
+        if delay <= 0 { DispatchQueue.main.async(execute: work) }
+        else { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }
+        return work
+    }
+    var performFocus: ((WindowID, Discovery.Window) -> Void)?
     var readEnhancedUI: (AXUIElement) -> Bool? = { AX.value($0, "AXEnhancedUserInterface") as? Bool }
     var setEnhancedUI: (AXUIElement, Bool) -> Void = { AX.set($0, "AXEnhancedUserInterface", $1 ? kCFBooleanTrue : kCFBooleanFalse) }
     var writeWindowFrame: (WindowID, AXUIElement, Rect) -> Void = { _, element, target in AX.setFrame(element, target) }
 
     init(discovery: Discovery, displays: DisplayCatalog) { self.discovery = discovery; self.displays = displays }
 
-    func suppresses(_ id: WindowID) -> Bool { suppression[id, default: 0] > ProcessInfo.processInfo.systemUptime }
+    func suppresses(_ id: WindowID) -> Bool { suppression[id, default: 0] > now() }
     func acceptsFocus(_ pid: Int32) -> Bool {
         FocusForwarding.accepts(pid: pid, frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                                echoes: ownFocus, now: ProcessInfo.processInfo.systemUptime)
+                                echoes: ownFocus, now: now())
     }
     func suppressesActivation(_ pid: Int32) -> Bool {
         guard !ownFocus.isEmpty else { return false }
-        if ownFocus.activation(pid, now: ProcessInfo.processInfo.systemUptime) { return true }
+        if ownFocus.activation(pid, now: now()) { return true }
         focusRead?.cancel()
+        focusRead = nil
+        focusReadTarget = nil
         return false
     }
 
     func forget(_ id: WindowID) {
         geometry.cancel(id)
+        cancelFocus(matching: id)
         correctedFrames.removeValue(forKey: id)
         spaces.removeValue(forKey: id); frames.removeValue(forKey: id)
         suppression.removeValue(forKey: id); deferred.removeValue(forKey: id)
@@ -399,36 +501,98 @@ final class Reconciler {
     /// Suppresses echoes from `id`'s app while a slide capture holds back the actual focus call.
     func expectFocus(_ id: WindowID) {
         guard let window = discovery.windows[id] else { return }
-        ownFocus.add(window.info.pid, now: ProcessInfo.processInfo.systemUptime)
+        ownFocus.add(window.info.pid, now: now())
     }
 
-    /// The echo starts now, but the Accessibility calls run once per main-loop turn for the latest target only, so a
-    /// burst of focus commands (Cmd+` pressed quickly) does not queue one slow round of calls per press.
+    /// Cancels any pending focus call or settle reread not targeting `keep`.
+    func cancelFocus(unless keep: WindowID? = nil) {
+        if let pending = pendingFocus, pending.id != keep {
+            pendingFocus = nil
+            focusWork?.cancel()
+            focusWork = nil
+        }
+        if let target = focusReadTarget, target != keep {
+            focusRead?.cancel()
+            focusRead = nil
+            focusReadTarget = nil
+        }
+    }
+
+    private func cancelFocus(matching id: WindowID) {
+        if pendingFocus?.id == id {
+            pendingFocus = nil
+            focusWork?.cancel()
+            focusWork = nil
+        }
+        if focusReadTarget == id {
+            focusRead?.cancel()
+            focusRead = nil
+            focusReadTarget = nil
+        }
+    }
+
+    /// The echo starts now, and the Accessibility/SkyLight focus calls run once per main-loop turn for the latest
+    /// target only, after WindowServer confirms the window has left its stash Space.
     func focus(_ id: WindowID) {
         guard let window = discovery.windows[id] else { return }
-        ownFocus.add(window.info.pid, now: ProcessInfo.processInfo.systemUptime)
+        let current = now()
+        ownFocus.add(window.info.pid, now: current)
         focusRead?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, case .known(let reported) = self.discovery.acceptedFocus(pid: window.info.pid) else { return }
-                self.focusSettled?(id, reported)
-            }
-        }
-        focusRead = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + FocusEchoes.interval, execute: work)
-        let scheduled = pendingFocus != nil
-        pendingFocus = id
+        focusRead = nil
+        focusReadTarget = nil
+        let scheduled = focusWork != nil
+        pendingFocus = (id, current + FocusReadiness.timeout)
         if !scheduled {
-            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.applyPendingFocus() } }
+            focusWork = scheduleWork(0) { [weak self] in self?.applyPendingFocus() }
         }
     }
 
     private func applyPendingFocus() {
-        guard let id = pendingFocus else { return }
-        pendingFocus = nil
-        guard let window = discovery.windows[id], let app = NSRunningApplication(processIdentifier: window.info.pid) else { return }
-        let start = ProcessInfo.processInfo.systemUptime
-        defer { lastFocusMilliseconds = (ProcessInfo.processInfo.systemUptime - start) * 1000 }
+        focusWork = nil
+        guard let pending = pendingFocus else { return }
+        let id = pending.id
+        guard let window = discovery.windows[id] else { pendingFocus = nil; return }
+        let readiness = FocusReadiness.check(
+            id: id, fullscreen: window.info.fullscreen, scene: scene, displays: displays.infos,
+            windowSpaces: readWindowSpaces(id),
+            currentSpace: { displayID in
+                guard let native = displays.displays.first(where: { $0.info.id == displayID }) else { return 0 }
+                return readCurrentSpace(native.identifier)
+            },
+            isFullscreenSpace: { displays.fullscreenSpaces.contains($0) }
+        )
+        switch readiness {
+        case .abort:
+            pendingFocus = nil
+            return
+        case .wait:
+            if now() < pending.deadline {
+                focusWork = scheduleWork(FocusReadiness.pollInterval) { [weak self] in self?.applyPendingFocus() }
+            } else {
+                pendingFocus = nil
+                logger.notice("Skipped focusing window \(id) because its Space move did not settle")
+            }
+            return
+        case .ready:
+            pendingFocus = nil
+        }
+        ownFocus.add(window.info.pid, now: now())
+        focusRead?.cancel()
+        focusReadTarget = id
+        focusRead = scheduleWork(FocusEchoes.interval) { [weak self] in
+            guard let self, self.focusReadTarget == id else { return }
+            self.focusRead = nil
+            self.focusReadTarget = nil
+            guard case .known(let reported) = self.discovery.acceptedFocus(pid: window.info.pid) else { return }
+            self.focusSettled?(id, reported)
+        }
+        if let performFocus {
+            performFocus(id, window)
+            return
+        }
+        guard let app = NSRunningApplication(processIdentifier: window.info.pid) else { return }
+        let start = now()
+        defer { lastFocusMilliseconds = (now() - start) * 1000 }
         AX.set(window.element, kAXMainAttribute, kCFBooleanTrue)
         AX.set(window.element, kAXFocusedAttribute, kCFBooleanTrue)
         AX.perform(window.element, kAXRaiseAction)

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CSkyLight
 import MinitileCore
 
@@ -306,15 +307,22 @@ extension AppDelegate {
             self.edgePanels.hide()
             self.edgeDisplayCache.refreshSpaces { csl_current_space($0 as CFString) }
             guard self.discovery?.frozen == false else { return }
-            self.displays.bounceFromStash()
+            let bounced = self.bounceFromStash()
             // The model learns of windows entering or leaving full screen before the reconciler rereads where
             // windows stand, so no later reconcile pulls a full screen window back to the desktop.
             _ = self.displays.spacesChanged()
             self.discovery?.spaceChanged()
             self.reconciler?.refreshSpaces()
             self.discovery?.recheckSoon()
+            if !bounced {
+                self.keyboard?.update(config: self.engine.config, displays: self.displays, dragged: self.reconciler?.dragging)
+                self.updateSwipes()
+            }
+        }
+        observe(DistributedNotificationCenter.default(),
+                NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)) { [weak self] _ in
+            guard let self, !self.quitting else { return }
             self.keyboard?.update(config: self.engine.config, displays: self.displays, dragged: self.reconciler?.dragging)
-            self.updateSwipes()
         }
         observe(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] _ in
             self?.scheduleDisplays()
@@ -354,7 +362,14 @@ extension AppDelegate {
                 self.checkGrabModifiers()
                 self.swipes?.checkHealth()
                 self.edgeDrops?.checkHealth()
-                self.warnings["secure-input"] = csl_secure_input_enabled() ? "Secure input is blocking keyboard shortcuts" : nil
+                let secureInput = csl_secure_input_enabled()
+                if secureInput != self.secureInputActive {
+                    self.secureInputActive = secureInput
+                    self.keyboard?.resetHeld()
+                }
+                self.warnings["secure-input"] = secureInput ? "Secure input is blocking keyboard shortcuts" : nil
+                self.secureInputNotice.update(enabled: self.started && !self.quitting && self.suspendedReasons.isEmpty && secureInput,
+                                              display: self.engine.commandDisplay)
                 self.warnings["keyboard"] = self.keyboard?.unavailable == true ? "Keyboard tap unavailable; check Accessibility and restart" : nil
                 self.warnings["swipes"] = self.swipes?.unavailable == true ? "Trackpad swipe tap unavailable; swipes stay with macOS until a config reload" : nil
                 self.warnings["edge-drops"] = self.edgeDrops?.unavailable == true ? "Edge drop tap unavailable; screen edges stay with macOS until a config reload" : nil
@@ -423,6 +438,8 @@ extension AppDelegate {
         if enabled {
             dropPanels.hide(); edgeDrops?.cancel(); edgePanels.hide(); endGrab(); cancelNativeTiling()
             suspendPendingAppearances()
+            reconciler?.cancelFocus(); viewEcho.reset()
+            secureInputNotice.update(enabled: false, display: nil)
             closeFocusRead?.cancel(); closeFocus = CloseFocus(); spaceSync = []
         }
         if shouldResume { resume() }
@@ -435,7 +452,7 @@ extension AppDelegate {
         let start = ProcessInfo.processInfo.systemUptime
         func since(_ time: TimeInterval) -> Double { (ProcessInfo.processInfo.systemUptime - time) * 1000 }
         let changed = displays.refresh()
-        displays.bounceFromStash()
+        bounceFromStash()
         // A window that went full screen meanwhile must leave the scene before it is applied again.
         discovery.spaceChanged()
         reconciler.refreshSpaces(invalidateFrames: true)
@@ -478,19 +495,22 @@ extension AppDelegate {
 
     func activate(_ pid: Int32, received: TimeInterval, source: String) {
         guard started, discovery?.frozen == false, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        if bounceFromStash() { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now < viewEchoUntil, discovery?.hasTerminatedApplication() == true { closeFocus.noteClose(now: now) }
+        if StashBounce.ignoresActivation(pid: pid, state: engine.savedState(), now: now, until: stashBouncedUntil) { return }
+        if let lastActivation, lastActivation.pid == pid, now - lastActivation.time < 0.15 { return }
+        lastActivation = (pid, now)
+        if now < viewEcho.until, discovery?.hasTerminatedApplication() == true { closeFocus.noteClose(now: now) }
         var skipPageShow = now < spaceSwitchedUntil
         switch closeFocus.activation(pid: pid, focus: engine.savedState().focus, holding: transitions.isHolding,
-                                     now: now, echoUntil: viewEchoUntil) {
+                                     now: now, echoUntil: viewEcho.until) {
         case .accept: break
         case .ignore: return
         case .refocus(let id): reconciler?.focus(id); return
         case .skipPageShow: skipPageShow = true
         }
         guard reconciler?.suppressesActivation(pid) != true else { return }
-        if let lastActivation, lastActivation.pid == pid, now - lastActivation.time < 0.15 { return }
-        lastActivation = (pid, now)
+        if !skipPageShow { viewEcho.clearUnfocusedDisplay() }
         // Activation races macOS's own desktop switch, so a reconcile held for a transition goes out first.
         transitions.flush()
         reconciler?.activation = (pid, source, received)
@@ -531,7 +551,7 @@ extension AppDelegate {
                 let now = ProcessInfo.processInfo.systemUptime
                 switch CloseFocus.step(focus: self.engine.savedState().focus, read: discovery.focusAfterClose(),
                                        holdsUnfocusedView: self.closeFocus.holdsUnfocusedView, now: now,
-                                       echoUntil: self.viewEchoUntil) {
+                                       echoUntil: self.viewEcho.until) {
                 case .none: break
                 case .follow(let id): self.focusReported(id)
                 case .fallback: self.handle(.noFocusAfterClose)

@@ -85,3 +85,41 @@ private func display(_ id: DisplayID, _ need: DisplayNeed?) -> DisplayInfo {
     #expect(layout.desktops.count == 2 && layout.headerRect.minY > layout.labelRect(layout.desktops[1]).maxY)
     #expect(layout.bodyRect.minY >= layout.headerRect.maxY && layout.size.width == DesktopNoticeLayout.width)
 }
+
+@Test func secureInputNoticeWaitsPastBriefPromptsShowsOncePerEpisodeAndHidesOnClear() {
+    var timing = SecureInputNoticeTiming()
+    // Brief prompt (< 2 s) never shows.
+    timing.update(enabled: true, now: 100)
+    #expect(!timing.visible(now: 100) && timing.nextChange(now: 100) == 102)
+    timing.update(enabled: true, now: 101.5)
+    #expect(!timing.visible(now: 101.5))
+    timing.update(enabled: false, now: 101.8)
+    #expect(!timing.visible(now: 101.8) && timing.nextChange(now: 101.8) == nil)
+
+    // Sustained secure input shows once after 2 s for 8 s, then stays hidden for the rest of the episode.
+    timing.update(enabled: true, now: 200)
+    timing.update(enabled: true, now: 202)
+    #expect(timing.visible(now: 202) && timing.nextChange(now: 202) == 210)
+    timing.update(enabled: true, now: 209.9)
+    #expect(timing.visible(now: 209.9))
+    timing.update(enabled: true, now: 210)
+    #expect(!timing.visible(now: 210) && timing.nextChange(now: 210) == nil)
+    timing.update(enabled: true, now: 230)
+    #expect(!timing.visible(now: 230))
+
+    // Clearing hides immediately and arms a future episode.
+    timing.update(enabled: false, now: 231)
+    timing.update(enabled: true, now: 240)
+    timing.update(enabled: true, now: 242)
+    #expect(timing.visible(now: 242))
+    timing.update(enabled: false, now: 243)
+    #expect(!timing.visible(now: 243))
+}
+
+@Test @MainActor func secureInputNoticeLayoutMeasuresTitleAndBody() {
+    let layout = SecureInputNoticeLayout()
+    #expect(layout.bodyHeight > SecureInputNoticeLayout.bodySize)
+    #expect(layout.bodyRect.minY >= layout.titleRect.maxY)
+    #expect(layout.bodyRect.maxY + SecureInputNoticeLayout.margin == layout.size.height)
+    #expect(layout.size.width == SecureInputNoticeLayout.width)
+}

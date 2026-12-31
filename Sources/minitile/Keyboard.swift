@@ -10,10 +10,11 @@ struct NativeChord: Hashable {
 
 enum StashShortcuts {
     static func ids(spaces: [NativeSpace], current: UInt64, stash: UInt64, desktopNumber: Int?) -> Set<Int32> {
-        var ids: Set<Int32> = desktopNumber.map { [Int32(118 + $0 - 1)] } ?? []
+        var ids: Set<Int32> = desktopNumber.flatMap { (1...16).contains($0) ? [Int32(118 + $0 - 1)] : nil } ?? []
         guard let index = spaces.firstIndex(where: { $0.id == current }) else { return ids }
-        if index > 0, spaces[index - 1].id == stash { ids.insert(79) }
-        if index + 1 < spaces.count, spaces[index + 1].id == stash { ids.insert(81) }
+        // 79/81 are Move left/right a Space; 80/82 are their Shift-modified secondary shortcuts.
+        if index > 0, spaces[index - 1].id == stash { ids.formUnion([79, 80]) }
+        if index + 1 < spaces.count, spaces[index + 1].id == stash { ids.formUnion([81, 82]) }
         return ids
     }
 }
@@ -343,6 +344,7 @@ struct KeyRouter {
 struct KeyNameCache {
     struct Identity: Equatable {
         var sourceID: String
+        var fallbackID: String? = nil
         var keyboardType: UInt32
     }
 
@@ -352,6 +354,16 @@ struct KeyNameCache {
         for (index, code) in functionKeys.enumerated() { names[code] = "f\(index + 1)" }
         return names
     }()
+
+    /// On non-Latin layouts `UCKeyTranslate` yields no ASCII letters, which would drop letter bindings such as `Cmd+H`
+    /// and switcher `Q`. Merge letters and digits from the ASCII-capable fallback layout only when the primary has none.
+    static func merge(primary: [UInt16: String]?, asciiFallback: () -> [UInt16: String]?) -> [UInt16: String]? {
+        guard var names = primary else { return asciiFallback() }
+        let hasLetters = names.values.contains { $0.utf8.count == 1 && (97...122).contains($0.utf8.first!) }
+        guard !hasLetters, let fallback = asciiFallback() else { return names }
+        for (code, name) in fallback where names[code] == nil { names[code] = name }
+        return names
+    }
 
     private var cached: (identity: Identity, names: [UInt16: String])?
 
@@ -376,6 +388,7 @@ final class KeyboardTap: @unchecked Sendable {
     private var stopping = false
     private var failed = false
     private var dragEscape: (@Sendable () -> Void)?
+    private var pointerDown: (@MainActor @Sendable () -> Void)?
     @MainActor private var keyNameCache = KeyNameCache()
     let traceEnabled: Bool
     /// Every dispatched decision carries the uptime its event reached the tap, so the main thread can tell how long it
@@ -402,13 +415,17 @@ final class KeyboardTap: @unchecked Sendable {
         var key: UInt16 = 0, modifiers: UInt32 = 0, enabled = false
         let cycle = csl_symbolic_hotkey(CycleKey.hotkey, &key, &modifiers, &enabled) ? key : nil
         let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        let fallback = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
         let keyboardType = UInt32(LMGetKbdType())
-        let identity = source.flatMap { source -> KeyNameCache.Identity? in
-            guard let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
-            let id = Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
-            return KeyNameCache.Identity(sourceID: id, keyboardType: keyboardType)
+        func sourceID(_ inputSource: TISInputSource?) -> String? {
+            guard let inputSource, let pointer = TISGetInputSourceProperty(inputSource, kTISPropertyInputSourceID) else { return nil }
+            return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
         }
-        let names = keyNameCache.value(identity: identity, hotkey: cycle) { Self.keyNames(source: source, keyboardType: keyboardType) }
+        let identity = sourceID(source).map { KeyNameCache.Identity(sourceID: $0, fallbackID: sourceID(fallback), keyboardType: keyboardType) }
+        let names = keyNameCache.value(identity: identity, hotkey: cycle) {
+            KeyNameCache.merge(primary: Self.keyNames(source: source, keyboardType: keyboardType),
+                               asciiFallback: { Self.keyNames(source: fallback, keyboardType: keyboardType) })
+        }
         lock.withLock { router.bindings = config.bindings; router.names = names; router.blocked = blocked; router.dragged = dragged }
     }
 
@@ -416,6 +433,9 @@ final class KeyboardTap: @unchecked Sendable {
 
     /// Runs on the tap thread when Escape goes down with the left button held, before the key is passed on.
     func onDragEscape(_ action: @escaping @Sendable () -> Void) { lock.withLock { dragEscape = action } }
+
+    /// Runs on the main thread when a pointer press passes through outside an open switcher.
+    func onPointerDown(_ action: @escaping @MainActor @Sendable () -> Void) { lock.withLock { pointerDown = action } }
 
     func frontmost(managed: Bool) { lock.withLock { router.frontmostManaged = managed } }
 
@@ -495,7 +515,7 @@ final class KeyboardTap: @unchecked Sendable {
         CGEvent.tapEnable(tap: port, enable: true)
     }
 
-    private func resetHeld() {
+    func resetHeld() {
         lock.withLock { router.resetHeld(); traceFilter = KeyTraceFilter() }
     }
 
@@ -521,7 +541,12 @@ final class KeyboardTap: @unchecked Sendable {
         if let mousePhase {
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
             let point = Point(x: event.location.x, y: event.location.y)
-            let decision = lock.withLock { router.mouse(mousePhase, button: button, at: point) }
+            let (decision, notifyPointerDown): (KeyDecision, (@MainActor @Sendable () -> Void)?) = lock.withLock {
+                let decision = router.mouse(mousePhase, button: button, at: point)
+                let notify = mousePhase == .down && decision == .pass && router.switcher == nil ? pointerDown : nil
+                return (decision, notify)
+            }
+            if let notifyPointerDown { DispatchQueue.main.async { notifyPointerDown() } }
             if case .switcher = decision {
                 DispatchQueue.main.async { [handle] in handle(decision, nil, received) }
             }
